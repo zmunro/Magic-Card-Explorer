@@ -53,8 +53,11 @@ UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
 Compression=lzma2/max
 SolidCompression=yes
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; "x64" rather than the newer "x64compatible": the latter is a hard error on
+; Inno Setup below 6.3, while "x64" compiles on every 6.x (with at most a
+; deprecation warning) and still covers Windows-on-ARM via emulation.
+ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64
 ; Keeps the download honest about what it is in the Windows file properties.
 VersionInfoVersion={#AppVersion}
 VersionInfoCompany={#AppPublisher}

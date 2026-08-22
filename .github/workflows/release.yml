@@ -17,6 +17,10 @@ on:
       version:
         description: "Version to build (e.g. 1.0.1)"
         required: true
+      dry_run:
+        description: "Build and test everything, but publish nothing"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -96,6 +100,10 @@ jobs:
   publish:
     needs: [version, macos, windows]
     runs-on: ubuntu-latest
+    # A manual run defaults to a dry run, so the whole pipeline (including the
+    # Windows half, which cannot be built on a Mac) can be exercised without
+    # putting a release in front of anyone.
+    if: github.event_name == 'push' || inputs.dry_run == false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
