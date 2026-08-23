@@ -11,11 +11,13 @@
 Run with:  uv run magic_card.py
 """
 
+import csv
 import html
 import json
 import math
 import os
 import sys
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,12 +29,15 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFrame, QGraphicsScene, QGraphicsView,
-    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTextEdit,
-    QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMenu, QMessageBox, QPushButton, QSplitter, QTextBrowser,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
 API_URL = "https://api.scryfall.com/cards/random"
+# Re-fetching a saved card by its Scryfall id, to reopen it in the viewer.
+CARD_URL = "https://api.scryfall.com/cards/"
 HEADERS = {
     "User-Agent": "MagicCardViewer/1.0",
     "Accept": "application/json",
@@ -71,6 +76,52 @@ def user_data_dir() -> Path:
 
 # Where saved cards are recorded (JSON list, appended to over time).
 SAVE_PATH = user_data_dir() / "saved_cards.json"
+
+
+def load_saved() -> list:
+    """Read the saved-card list, tolerating a missing or corrupted file."""
+    try:
+        records = json.loads(SAVE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    return records if isinstance(records, list) else []
+
+
+def write_saved(records: list) -> bool:
+    """Overwrite the saved-card list. False if it couldn't be written."""
+    try:
+        SAVE_PATH.write_text(
+            json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        return False
+    return True
+
+
+# Column order used when exporting to a spreadsheet, with headings meant for
+# people rather than for the JSON keys underneath.
+EXPORT_COLUMNS = [
+    ("name", "Name"),
+    ("mana_cost", "Mana cost"),
+    ("type_line", "Type"),
+    ("set_name", "Set"),
+    ("oracle_text", "Rules text"),
+    ("scryfall_uri", "Scryfall link"),
+    ("saved_at", "Saved at"),
+]
+
+
+def export_records(records: list, path: Path) -> None:
+    """Write `records` to `path` as CSV or JSON, chosen by file extension."""
+    if path.suffix.lower() == ".json":
+        path.write_text(
+            json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
+        return
+    # newline="" is required for csv on Windows, or every row gains a blank line.
+    with path.open("w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.writer(fh)
+        writer.writerow([heading for _, heading in EXPORT_COLUMNS])
+        for record in records:
+            writer.writerow([record.get(key, "") for key, _ in EXPORT_COLUMNS])
 
 
 def _migrate_legacy_saves() -> None:
@@ -132,7 +183,7 @@ QPushButton#nav:disabled { color: #45454f; background: #1c1c23; }
 
 QPushButton#link {
     background: transparent; color: #8b8b97; border: none;
-    padding: 6px 6px; font-size: 12px;
+    padding: 6px 3px; font-size: 12px;
 }
 QPushButton#link:hover { color: #cdccd6; }
 QPushButton#link:checked { color: #b39df5; }
@@ -171,10 +222,10 @@ QCheckBox::indicator {
 }
 QCheckBox::indicator:checked { background: #7c3aed; border-color: #7c3aed; }
 
-QSplitter::handle:vertical {
+QSplitter#infoSplit::handle:vertical {
     background: #2a2a33; height: 4px; border-radius: 2px; margin: 4px 130px;
 }
-QSplitter::handle:vertical:hover { background: #7c3aed; }
+QSplitter#infoSplit::handle:vertical:hover { background: #7c3aed; }
 
 QMenu {
     background: #1b1b21; color: #d8d8e0; border: 1px solid #2a2a33;
@@ -182,6 +233,30 @@ QMenu {
 }
 QMenu::item { padding: 6px 18px; border-radius: 5px; }
 QMenu::item:selected { background: #7c3aed; color: #ffffff; }
+
+/* ---- saved-cards window ---- */
+QDialog { background: #131317; }
+
+QListWidget#savedList {
+    background: #1b1b21; color: #d8d8e0; border: 1px solid #2a2a33;
+    border-radius: 10px; padding: 4px; font-size: 13px; outline: none;
+}
+QListWidget#savedList::item { padding: 7px 9px; border-radius: 6px; }
+QListWidget#savedList::item:hover { background: #23232b; }
+QListWidget#savedList::item:selected { background: #7c3aed; color: #ffffff; }
+
+QTextBrowser#savedDetail {
+    background: #1b1b21; border: 1px solid #2a2a33; border-radius: 10px;
+    padding: 14px 16px; selection-background-color: #7c3aed;
+}
+
+QMessageBox { background: #131317; }
+QMessageBox QLabel { color: #d8d8e0; font-size: 13px; }
+QMessageBox QPushButton {
+    background: #23232b; color: #d8d8e0; border: none;
+    border-radius: 8px; padding: 7px 16px; font-size: 13px; min-width: 74px;
+}
+QMessageBox QPushButton:hover { background: #30303b; }
 """
 
 
@@ -347,6 +422,247 @@ def info_html(card: dict, face_index: int) -> str:
     return "".join(parts)
 
 
+class SavedCardsDialog(QDialog):
+    """Browse the saved-card list, reopen a card, export it, or prune it.
+
+    Its own window rather than a panel in the main one: the main window lays
+    out at a fixed design size and scales as a whole, which suits a single card
+    but not a list you want to make bigger.
+    """
+
+    def __init__(self, parent, on_open):
+        super().__init__(parent)
+        self._on_open = on_open      # called with a record to reopen it
+        self._records = []           # everything on disk
+        self._shown = []             # what the filter currently leaves visible
+
+        self.setWindowTitle("Saved cards")
+        self.resize(820, 520)
+        self.setMinimumSize(600, 380)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+        outer.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.filter_box = QLineEdit()
+        self.filter_box.setObjectName("search")
+        self.filter_box.setPlaceholderText("Filter by name, type or set…")
+        self.filter_box.setClearButtonEnabled(True)
+        self.filter_box.textChanged.connect(self._apply_filter)
+        self.count = QLabel()
+        self.count.setObjectName("caption")
+        top.addWidget(self.filter_box, 1)
+        top.addWidget(self.count)
+        outer.addLayout(top)
+
+        split = self.split = QSplitter(Qt.Horizontal)
+        split.setObjectName("savedSplit")
+        self.list = QListWidget()
+        self.list.setObjectName("savedList")
+        self.list.currentRowChanged.connect(self._show_detail)
+        self.list.itemDoubleClicked.connect(lambda _item: self._open())
+        self.detail = QTextBrowser()
+        self.detail.setObjectName("savedDetail")
+        self.detail.setOpenExternalLinks(True)
+        split.addWidget(self.list)
+        split.addWidget(self.detail)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 4)
+        split.setChildrenCollapsible(False)
+        outer.addWidget(split, 1)
+        self._split_sized = False
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.export_btn = self._button("Export…", self._export)
+        self.remove_btn = self._button("Remove", self._remove)
+        self.open_btn = self._button("Open in app", self._open, name="save")
+        row.addWidget(self.export_btn)
+        row.addWidget(self.remove_btn)
+        row.addStretch(1)
+        row.addWidget(self.open_btn)
+        close = self._button("Close", self.accept)
+        row.addWidget(close)
+        outer.addLayout(row)
+
+        self.reload()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Sizes set before the first layout pass are discarded, which would
+        # leave both panes at their size hint with dead space between them.
+        if not self._split_sized:
+            self._split_sized = True
+            width = self.split.width()
+            self.split.setSizes([int(width * 0.42), width - int(width * 0.42)])
+
+    def _button(self, text: str, slot, name: str = "nav") -> QPushButton:
+        btn = QPushButton(text)
+        btn.setObjectName(name)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.clicked.connect(slot)
+        return btn
+
+    # ---- data ---------------------------------------------------------
+
+    def reload(self):
+        self._records = load_saved()
+        self._apply_filter()
+
+    def _apply_filter(self):
+        needle = self.filter_box.text().strip().lower()
+        if needle:
+            self._shown = [
+                r for r in self._records
+                if needle in " ".join(str(r.get(k, "")) for k in
+                                      ("name", "type_line", "set_name")).lower()
+            ]
+        else:
+            self._shown = list(self._records)
+
+        self.list.clear()
+        for record in self._shown:
+            label = record.get("name") or "(unnamed)"
+            cost = record.get("mana_cost") or ""
+            self.list.addItem(QListWidgetItem(f"{label}    {cost}".rstrip()))
+
+        total = len(self._records)
+        if needle:
+            self.count.setText(f"{len(self._shown)} of {total}")
+        else:
+            self.count.setText(f"{total} card{'' if total == 1 else 's'}")
+
+        self.export_btn.setText(
+            f"Export {len(self._shown)}…" if self._shown else "Export…")
+
+        if self._shown:
+            self.list.setCurrentRow(0)
+        else:
+            self._show_detail(-1)
+        self._update_buttons()
+
+    def _selected(self):
+        row = self.list.currentRow()
+        if 0 <= row < len(self._shown):
+            return self._shown[row]
+        return None
+
+    def _update_buttons(self):
+        has = self._selected() is not None
+        self.open_btn.setEnabled(has)
+        self.remove_btn.setEnabled(has)
+        self.export_btn.setEnabled(bool(self._shown))
+
+    # ---- detail pane --------------------------------------------------
+
+    def _show_detail(self, _row: int):
+        record = self._selected()
+        self._update_buttons()
+        if not record:
+            if self._records:
+                msg = "Nothing matches that filter."
+            else:
+                msg = ("No saved cards yet.<br><br>"
+                       "Draw a card and press <b>Save</b> to keep it.")
+            self.detail.setHtml(
+                f"<div style='color:#8b8b97;font-size:13px'>{msg}</div>")
+            return
+
+        def esc(key):
+            return html.escape(str(record.get(key, "") or ""))
+
+        oracle = esc("oracle_text").replace("\n", "<br>")
+        saved_at = esc("saved_at").replace("T", " ").replace("+00:00", " UTC")
+        link = esc("scryfall_uri")
+
+        parts = [
+            "<div style='font-size:16px;color:#e6e6ee'><b>",
+            esc("name"), "</b></div>",
+        ]
+        if record.get("mana_cost"):
+            parts += ["<div style='color:#cfc6ea;font-size:13px'>",
+                      esc("mana_cost"), "</div>"]
+        parts += [
+            "<div style='color:#8b8b97;font-size:12px;margin-top:4px'>",
+            esc("type_line"), "</div>",
+            "<div style='color:#8b8b97;font-size:12px'>", esc("set_name"), "</div>",
+        ]
+        if oracle:
+            parts += ["<div style='color:#d8d8e0;font-size:13px;margin-top:10px'>",
+                      oracle, "</div>"]
+        parts += ["<div style='color:#5f5f6b;font-size:11px;margin-top:12px'>Saved ",
+                  saved_at, "</div>"]
+        if link:
+            parts += ["<div style='font-size:12px;margin-top:6px'>",
+                      f"<a style='color:#8b5cf6' href='{link}'>View on Scryfall</a>",
+                      "</div>"]
+        self.detail.setHtml("".join(parts))
+
+    # ---- actions ------------------------------------------------------
+
+    def _open(self):
+        record = self._selected()
+        if record:
+            self._on_open(record)
+            self.accept()
+
+    def _remove(self):
+        record = self._selected()
+        if not record:
+            return
+        name = record.get("name") or "this card"
+        confirm = QMessageBox(self)
+        confirm.setWindowTitle("Remove saved card")
+        confirm.setText(f"Remove {name} from your saved cards?")
+        confirm.setInformativeText("This only changes your saved list.")
+        confirm.setStandardButtons(QMessageBox.Cancel | QMessageBox.Yes)
+        confirm.setDefaultButton(QMessageBox.Cancel)
+        if confirm.exec() != QMessageBox.Yes:
+            return
+
+        # Match on identity, not list position: the visible rows are filtered.
+        cid = record.get("scryfall_id")
+        if cid:
+            kept = [r for r in self._records if r.get("scryfall_id") != cid]
+        else:
+            kept = [r for r in self._records if r is not record]
+
+        if not write_saved(kept):
+            QMessageBox.warning(self, "Couldn't save",
+                                f"Nothing was changed — {SAVE_PATH} isn't writable.")
+            return
+        row = self.list.currentRow()
+        self._records = kept
+        self._apply_filter()
+        # Keep the selection near where it was rather than jumping to the top.
+        if self._shown:
+            self.list.setCurrentRow(min(row, len(self._shown) - 1))
+
+    def _export(self):
+        if not self._shown:
+            return
+        default = str(Path.home() / "saved_cards.csv")
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "Export saved cards", default,
+            "Spreadsheet (*.csv);;JSON (*.json)")
+        if not path:
+            return
+        target = Path(path)
+        if not target.suffix:
+            target = target.with_suffix(".json" if "json" in chosen else ".csv")
+        try:
+            export_records(self._shown, target)
+        except Exception as exc:  # noqa: BLE001 - surface any write failure
+            QMessageBox.warning(self, "Couldn't export", str(exc))
+            return
+        QMessageBox.information(
+            self, "Exported",
+            f"Wrote {len(self._shown)} card"
+            f"{'' if len(self._shown) == 1 else 's'} to\n{target}")
+
+
 class Bridge(QObject):
     """Carries results from background download threads to the GUI thread."""
     card_ready = Signal(int, object, object)          # rid, card, image bytes
@@ -390,6 +706,7 @@ class MagicCardWindow(QWidget):
         root.setSpacing(0)
 
         splitter = QSplitter(Qt.Vertical)
+        splitter.setObjectName("infoSplit")
         splitter.setHandleWidth(10)
         splitter.setChildrenCollapsible(False)
 
@@ -474,6 +791,7 @@ class MagicCardWindow(QWidget):
         ]
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self.save_current)
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self.focus_search)
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self.open_saved)
 
     # ---- window scaling ------------------------------------------------
 
@@ -534,7 +852,9 @@ class MagicCardWindow(QWidget):
     def _build_controls(self) -> QHBoxLayout:
         bar = QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
-        bar.setSpacing(6)
+        # 4, not 6: seven buttons have to fit the fixed design width, and at 6
+        # the Save label gets compressed until it clips.
+        bar.setSpacing(4)
 
         self.back_btn = self._nav_button("‹", self.go_back)
         self.fwd_btn = self._nav_button("›", self.go_forward)
@@ -544,6 +864,13 @@ class MagicCardWindow(QWidget):
         bar.addWidget(self.fwd_btn)
         bar.addWidget(self.flip_btn)
         bar.addStretch(1)
+
+        self.saved_btn = QPushButton("Saved")
+        self.saved_btn.setObjectName("link")
+        self.saved_btn.setCursor(Qt.PointingHandCursor)
+        self.saved_btn.setToolTip("View, export and remove saved cards (Ctrl+L)")
+        self.saved_btn.clicked.connect(self.open_saved)
+        bar.addWidget(self.saved_btn)
 
         self.filters_btn = QPushButton("Filters")
         self.filters_btn.setObjectName("link")
@@ -565,7 +892,7 @@ class MagicCardWindow(QWidget):
         self.save_btn = QPushButton("Save")
         self.save_btn.setObjectName("save")
         self.save_btn.setCursor(Qt.PointingHandCursor)
-        self.save_btn.setToolTip("Save this card to saved_cards.json")
+        self.save_btn.setToolTip("Keep this card (Ctrl+S)")
         self.save_btn.clicked.connect(self.save_current)
         bar.addWidget(self.save_btn)
         return bar
@@ -856,24 +1183,52 @@ class MagicCardWindow(QWidget):
             self.caption.setText("Nothing to save yet")
             return
         card = entry["card"]
-        try:
-            existing = json.loads(SAVE_PATH.read_text()) if SAVE_PATH.exists() else []
-            if not isinstance(existing, list):
-                existing = []
-        except Exception:
-            existing = []
+        existing = load_saved()
 
         if any(r.get("scryfall_id") == card["id"] for r in existing):
             self.caption.setText(f"Already saved · {card['name']}")
             return
 
         existing.append(self._card_record(card))
-        try:
-            SAVE_PATH.write_text(json.dumps(existing, indent=2, ensure_ascii=False))
-        except Exception:
+        if not write_saved(existing):
             self.caption.setText("Couldn't write saved_cards.json")
             return
         self.caption.setText(f"Saved · {card['name']}  ({len(existing)} in list)")
+
+    # ---- saved-card collection ----------------------------------------
+
+    def open_saved(self):
+        SavedCardsDialog(self, self.show_saved_card).exec()
+
+    def show_saved_card(self, record: dict):
+        """Reopen a saved card in the main view, by its Scryfall id."""
+        cid = record.get("scryfall_id")
+        if not cid:
+            self.caption.setText("That saved card has no Scryfall id")
+            return
+        self._req_id += 1
+        rid = self._req_id
+        self.caption.setText(f"Loading {record.get('name') or 'card'}…")
+        threading.Thread(
+            target=self._saved_card_worker, args=(rid, cid), daemon=True,
+        ).start()
+
+    def _saved_card_worker(self, rid: int, cid: str):
+        try:
+            resp = requests.get(CARD_URL + cid, headers=HEADERS, timeout=15)
+            if resp.status_code == 404:
+                raise LookupError("Scryfall no longer has that card")
+            resp.raise_for_status()
+            card = normalize_card(resp.json())
+            uri = card["faces"][0]["image_uri"]
+            if not uri:
+                raise LookupError("Card has no image")
+            img = requests.get(uri, headers=HEADERS, timeout=15).content
+            self.bridge.card_ready.emit(rid, card, img)
+        except LookupError as exc:
+            self.bridge.error.emit(rid, str(exc))
+        except Exception:
+            self.bridge.error.emit(rid, "Couldn't reach Scryfall")
 
 
 def selftest() -> int:
@@ -939,9 +1294,33 @@ def selftest() -> int:
             raise RuntimeError("icon render produced a null pixmap")
         return None
 
+    def export_formats():
+        # A temporary directory, so a selftest never touches a real collection.
+        sample = [{
+            "name": "Test Card", "mana_cost": "{1}{U}", "type_line": "Instant",
+            "set_name": "Testing", "oracle_text": "Draw a card.\nThen draw again.",
+            "scryfall_uri": "https://scryfall.com/", "saved_at": "2026-01-01T00:00:00+00:00",
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            as_csv, as_json = Path(tmp) / "s.csv", Path(tmp) / "s.json"
+            export_records(sample, as_csv)
+            export_records(sample, as_json)
+            rows = list(csv.reader(as_csv.read_text(encoding="utf-8-sig").splitlines()))
+            if len(rows) != 2 or rows[0][0] != "Name" or rows[1][0] != "Test Card":
+                raise RuntimeError("CSV export did not round-trip")
+            if json.loads(as_json.read_text(encoding="utf-8")) != sample:
+                raise RuntimeError("JSON export did not round-trip")
+        return "csv + json"
+
+    def read_collection():
+        records = load_saved()
+        return f"{len(records)} card{'' if len(records) == 1 else 's'} on file"
+
     check("scryfall api over TLS", fetch_card)
     check("card image decode", fetch_image)
     check("writable data directory", write_save_dir)
+    check("saved-card list readable", read_collection)
+    check("export to csv / json", export_formats)
     check("icon rendering", render_icon)
 
     if failures:

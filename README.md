@@ -63,6 +63,18 @@ After that it opens normally forever.
 - **Save** records the current card for keeping — name, mana cost, type, oracle
   text, set, Scryfall id/link and a timestamp. Duplicates are skipped.
   (Shortcut: `Ctrl+S`.)
+- **Saved** opens the collection in its own resizable window (shortcut:
+  `Ctrl+L`):
+  - **Filter** box narrows the list by name, type or set as you type.
+  - Selecting a card shows its mana cost, type, rules text, when you saved it,
+    and a link through to Scryfall.
+  - **Open in app** puts that card back in the viewer — double-clicking the row
+    does the same.
+  - **Remove** drops a card from the list, after asking. It only changes your
+    saved list; nothing else is touched.
+  - **Export…** writes the list out as a spreadsheet (`.csv`, opens straight in
+    Excel or Numbers) or as `.json`. With a filter active it exports just the
+    cards you can see, and the button says how many.
 - **Right-click the card image** to copy it: *Copy Image* puts the picture on
   the clipboard at full Scryfall resolution, *Copy Image URL* copies the direct
   link. Both act on the face currently shown, so flip first to copy the back.
@@ -88,7 +100,9 @@ Scryfall's own explanation of what it couldn't parse.
 
 ### Where saved cards live
 
-Saved cards go in a per-user folder, so they survive reinstalling and updating:
+Saved cards go in a per-user folder, so they survive reinstalling and updating.
+You never need to go looking for the file — **Saved → Export…** writes a copy
+wherever you want — but it lives here:
 
 | | |
 | --- | --- |

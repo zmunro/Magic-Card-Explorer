@@ -16,7 +16,12 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
 APP_NAME="Magic Card Explorer"
-VOL_NAME="Magic Card Explorer"
+# Deliberately NOT the same as APP_NAME. macOS 14+ App Management protection
+# treats /Volumes/<X>/<X>.app as a canonical installed app and denies writes
+# there ("Operation not permitted") unless the calling process holds the App
+# Management TCC grant, which breaks the build on a developer Mac. Naming the
+# volume differently sidesteps it — and "Install …" is what the window says.
+VOL_NAME="Install Magic Card Explorer"
 VERSION="${APP_VERSION:-$(tr -d '[:space:]' < VERSION)}"
 # "Apple-Silicon"/"Intel" rather than arm64/x86_64 — the download page and the
 # release notes are read by people who have never heard of either.
