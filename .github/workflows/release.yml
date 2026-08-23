@@ -1,0 +1,149 @@
+name: Release
+
+# Push a tag to cut a release:
+#
+#     git tag v1.0.1 && git push origin v1.0.1
+#
+# That builds the Mac disk images and the Windows installer, smoke-tests each
+# one, and publishes them as a GitHub Release. The download links in README.md
+# point at /releases/latest/download/..., so they start working automatically
+# and never need updating.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (e.g. 1.0.1)"
+        required: true
+      dry_run:
+        description: "Build and test everything, but publish nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - id: pick
+        # A tag push wins; a manual run uses the typed-in version.
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ github.event.inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Building version $V"
+
+  macos:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Apple Silicon (M1 and later) — what almost every current Mac is.
+          - runner: macos-14
+            arch: Apple-Silicon
+          # Intel Macs. If GitHub retires this runner image, delete this entry;
+          # the Apple Silicon build will still ship.
+          - runner: macos-13
+            arch: Intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build the disk image
+        env:
+          APP_VERSION: ${{ needs.version.outputs.version }}
+        run: ./packaging/build_macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Make sure Inno Setup is available
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build the installer
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.version.outputs.version }}
+        run: powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*-Setup.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [version, macos, windows]
+    runs-on: ubuntu-latest
+    # A manual run defaults to a dry run, so the whole pipeline (including the
+    # Windows half, which cannot be built on a Mac) can be exercised without
+    # putting a release in front of anyone.
+    if: github.event_name == 'push' || inputs.dry_run == false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Check what we are about to publish
+        run: ls -lh artifacts
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          name: Magic Card Explorer ${{ needs.version.outputs.version }}
+          files: artifacts/*
+          generate_release_notes: true
+          body: |
+            ## Download
+
+            | Your computer | File |
+            |---|---|
+            | **Mac** (Apple silicon — M1/M2/M3/M4) | `Magic-Card-Explorer-macOS-Apple-Silicon.dmg` |
+            | **Mac** (older Intel Macs) | `Magic-Card-Explorer-macOS-Intel.dmg` |
+            | **Windows** (64-bit) | `Magic-Card-Explorer-Windows-Setup.exe` |
+
+            Not sure which Mac you have? Apple menu → About This Mac. If the Chip
+            line mentions Apple, take the Apple-Silicon file.
+
+            Nothing else is needed — Python, Qt and every dependency are already
+            inside the download.
+
+            ### First launch
+
+            These builds are not signed with a paid Apple or Microsoft
+            certificate, so each system warns once that it cannot verify the
+            developer:
+
+            * **macOS** — click *Done*, open **System Settings → Privacy &
+              Security**, scroll down and click **Open Anyway**.
+            * **Windows** — click **More info**, then **Run anyway**.
+
+            You only do this the first time.

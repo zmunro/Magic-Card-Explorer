@@ -1,20 +1,44 @@
 # Magic Card Viewer
 
-A tiny, minimal local desktop app (Qt / PySide6, no browser) that shows a random
+A tiny, minimal desktop app (Qt / PySide6, no browser) that shows a random
 Magic: The Gathering card from [Scryfall](https://scryfall.com/docs/api).
 
-## Run it
+## Download
 
-```bash
-uv run magic_card.py
-```
+**[⬇ Download page](https://zmunro.github.io/Magic-Card-Explorer/)** — picks the
+right file for your computer automatically.
 
-or double-click `Magic Card.command` in Finder.
+Or take one directly:
 
-The first run downloads the two dependencies (PySide6, requests) into an
-isolated environment — PySide6 is a large download the first time, but after
-that it starts quickly. No install step needed beyond having
-[uv](https://docs.astral.sh/uv/) on the machine.
+| Your computer | Download |
+| --- | --- |
+| **Mac** — Apple silicon (M1 and later) | [Magic-Card-Explorer-macOS-Apple-Silicon.dmg](https://github.com/zmunro/Magic-Card-Explorer/releases/latest/download/Magic-Card-Explorer-macOS-Apple-Silicon.dmg) |
+| **Mac** — older Intel Macs | [Magic-Card-Explorer-macOS-Intel.dmg](https://github.com/zmunro/Magic-Card-Explorer/releases/latest/download/Magic-Card-Explorer-macOS-Intel.dmg) |
+| **Windows** 10 & 11 (64-bit) | [Magic-Card-Explorer-Windows-Setup.exe](https://github.com/zmunro/Magic-Card-Explorer/releases/latest/download/Magic-Card-Explorer-Windows-Setup.exe) |
+
+Nothing else is needed — Python, Qt and every dependency are already inside the
+download. No setup, no account, no command line.
+
+*Not sure which Mac you have?*  menu → About This Mac. If the *Chip* line
+mentions Apple, take the Apple silicon one.
+
+### Installing
+
+- **Mac** — open the `.dmg` and drag the spiral onto **Applications**.
+- **Windows** — run the `.exe`. It installs for just you, so it never asks for
+  an administrator password, and lands in your Start menu.
+
+### The first time you open it
+
+These builds aren't signed with a paid Apple or Microsoft certificate, so each
+system warns **once** that it can't verify who made the app. That's a statement
+about the certificate, not about the app. To get past it:
+
+- **macOS** — click *Done* on the warning, then open **System Settings →
+  Privacy & Security**, scroll down, and click **Open Anyway**.
+- **Windows** — click **More info**, then **Run anyway**.
+
+After that it opens normally forever.
 
 ## Using it
 
@@ -36,9 +60,9 @@ that it starts quickly. No install step needed beyond having
   both the image and the info panel to the other face — clicking the card
   image flips it too. For split/adventure cards it flips the info panel
   between halves. (Shortcut: `f`.)
-- **Save** records the current card to `saved_cards.json` (next to the app) for
-  keeping — name, mana cost, type, oracle text, set, Scryfall id/link and a
-  timestamp. Duplicates are skipped. (Shortcut: `Ctrl+S`.)
+- **Save** records the current card for keeping — name, mana cost, type, oracle
+  text, set, Scryfall id/link and a timestamp. Duplicates are skipped.
+  (Shortcut: `Ctrl+S`.)
 - **Right-click the card image** to copy it: *Copy Image* puts the picture on
   the clipboard at full Scryfall resolution, *Copy Image URL* copies the direct
   link. Both act on the face currently shown, so flip first to copy the back.
@@ -61,4 +85,84 @@ that it starts quickly. No install step needed beyond having
 Some combinations match nothing (e.g. Secret Lair + Old) — the app just says
 so; loosen a filter and draw again. If a query is malformed, the caption shows
 Scryfall's own explanation of what it couldn't parse.
-# Magic-Card-Explorer
+
+### Where saved cards live
+
+Saved cards go in a per-user folder, so they survive reinstalling and updating:
+
+| | |
+| --- | --- |
+| macOS | `~/Library/Application Support/Magic Card Explorer/saved_cards.json` |
+| Windows | `%APPDATA%\Magic Card Explorer\saved_cards.json` |
+
+Running from source picks up a `saved_cards.json` sitting next to the script
+and copies it across on first run. The installed app can't do that — it has no
+idea where you used to keep the script — so if you have an older collection to
+carry over, move it yourself once:
+
+```bash
+mkdir -p ~/Library/Application\ Support/Magic\ Card\ Explorer
+cp saved_cards.json ~/Library/Application\ Support/Magic\ Card\ Explorer/
+```
+
+## Developing
+
+Run straight from source — the script's inline dependency header means
+[uv](https://docs.astral.sh/uv/) fetches PySide6 and requests into an isolated
+environment on first run:
+
+```bash
+uv run magic_card.py
+```
+
+Check that a build is healthy without clicking through the UI:
+
+```bash
+uv run magic_card.py --selftest
+```
+
+That exercises the things that break in a packaged app — TLS to Scryfall, image
+decoding, and a writable data directory — and exits non-zero on failure. The
+release builds run it against the frozen binary and refuse to package a build
+that fails.
+
+### Building the downloads
+
+```bash
+./packaging/build_macos.sh
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+```
+
+Each script renders the icons, freezes the app with PyInstaller, smoke-tests the
+result, and wraps it up (a drag-to-install `.dmg`, or an Inno Setup installer).
+Both need only `uv`; the Windows one also needs Inno Setup 6.
+
+### Cutting a release
+
+```bash
+git tag v1.0.1 && git push origin v1.0.1
+```
+
+[The release workflow](.github/workflows/release.yml) builds all three
+downloads, smoke-tests each, and publishes them as a GitHub Release. The
+download links above point at `releases/latest`, so they pick up the new
+version on their own.
+
+The artwork is generated from the app's own spiral, so it can't drift:
+
+```bash
+uv run packaging/make_icons.py          # .icns + .ico
+uv run packaging/make_dmg_background.py # installer window art
+```
+
+### A note on signing
+
+The builds are unsigned, which is what causes the one-time warning described
+above. Removing it means paying for a certificate on each platform — an [Apple
+Developer](https://developer.apple.com/programs/) membership ($99/year) for
+notarization, and a code-signing certificate for Windows. If you get an Apple
+one, add `codesign_identity` in [`packaging/magic_card.spec`](packaging/magic_card.spec)
+and a `notarytool submit --wait` step after the `.dmg` is built.
