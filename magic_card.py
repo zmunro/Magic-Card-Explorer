@@ -15,9 +15,7 @@ import csv
 import html
 import json
 import math
-import os
 import sys
-import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,30 +50,9 @@ CARD_H = 418  # Scryfall "normal" images are 488x680 → 300 wide keeps aspect
 DESIGN_W = 360
 DESIGN_H = 720
 
-APP_NAME = "Magic Card Explorer"
-
-
-def user_data_dir() -> Path:
-    """Per-user writable folder for our data.
-
-    A packaged app lives in a read-only bundle (and on macOS writing inside it
-    breaks the signature), so saved cards can't sit next to the executable the
-    way they did when this was just a script.
-    """
-    if sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support" / APP_NAME
-    elif sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
-        base = (Path(appdata) if appdata else Path.home()) / APP_NAME
-    else:
-        data_home = os.environ.get("XDG_DATA_HOME")
-        base = (Path(data_home) if data_home else Path.home() / ".local" / "share") / "magic-card-explorer"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
-
-
-# Where saved cards are recorded (JSON list, appended to over time).
-SAVE_PATH = user_data_dir() / "saved_cards.json"
+# Where saved cards are recorded (JSON list, appended to over time): a file
+# next to this script.
+SAVE_PATH = Path(__file__).resolve().with_name("saved_cards.json")
 
 
 def load_saved() -> list:
@@ -123,23 +100,6 @@ def export_records(records: list, path: Path) -> None:
         for record in records:
             writer.writerow([record.get(key, "") for key, _ in EXPORT_COLUMNS])
 
-
-def _migrate_legacy_saves() -> None:
-    """Carry over a saved_cards.json left next to the script by older versions."""
-    if SAVE_PATH.exists():
-        return
-    try:
-        legacy = Path(__file__).resolve().with_name("saved_cards.json")
-    except NameError:  # pragma: no cover - frozen builds have no __file__
-        return
-    if legacy.is_file() and legacy != SAVE_PATH:
-        try:
-            SAVE_PATH.write_text(legacy.read_text(encoding="utf-8"), encoding="utf-8")
-        except Exception:  # pragma: no cover - best effort, never block startup
-            pass
-
-
-_migrate_legacy_saves()
 
 RARITIES = {
     "Any rarity": None,
@@ -294,27 +254,6 @@ def make_spiral_icon(size=26, color="#ffffff") -> QPixmap:
     painter.end()
 
     pm.setDevicePixelRatio(scale)
-    return pm
-
-
-def make_app_icon(size=512) -> QPixmap:
-    """The launcher icon: the same spiral, on the app's purple rounded tile."""
-    pm = QPixmap(size, size)
-    pm.fill(Qt.transparent)
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-
-    tile = QPainterPath()
-    # macOS-ish corner radius; Windows crops square icons far less, so this
-    # reads correctly in both the Dock and the taskbar.
-    tile.addRoundedRect(0, 0, size, size, size * 0.22, size * 0.22)
-    painter.fillPath(tile, QColor("#7c3aed"))
-
-    spiral = make_spiral_icon(size, color="#ffffff")
-    spiral.setDevicePixelRatio(1.0)
-    painter.drawPixmap(0, 0, spiral.scaled(
-        size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-    painter.end()
     return pm
 
 
@@ -1231,115 +1170,8 @@ class MagicCardWindow(QWidget):
             self.bridge.error.emit(rid, "Couldn't reach Scryfall")
 
 
-def selftest() -> int:
-    """Prove a packaged build actually works, then exit.
-
-    Run by CI against the built binary before a release is published, and
-    useful for diagnosing an install that misbehaves on someone's machine:
-
-        "Magic Card Explorer.app/Contents/MacOS/Magic Card Explorer" --selftest
-
-    Checks the things that break when an app is frozen: bundled TLS
-    certificates, the image codecs the card art needs, and a writable data
-    directory outside the read-only app bundle.
-    """
-    app = QApplication(sys.argv)  # noqa: F841 - QPixmap needs an application
-    failures = []
-
-    def check(label, fn):
-        try:
-            detail = fn()
-        except Exception as exc:  # noqa: BLE001 - report anything that breaks
-            failures.append(label)
-            print(f"FAIL  {label}: {type(exc).__name__}: {exc}")
-        else:
-            print(f"ok    {label}" + (f" ({detail})" if detail else ""))
-
-    state = {}
-
-    def fetch_card():
-        # Exercises the bundled certificate store over real TLS.
-        resp = requests.get(API_URL, headers=HEADERS, timeout=30)
-        resp.raise_for_status()
-        state["card"] = resp.json()
-        return state["card"]["name"]
-
-    def fetch_image():
-        card = state["card"]
-        faces = card.get("card_faces") or [card]
-        url = None
-        for face in faces:
-            url = (face.get("image_uris") or {}).get("normal")
-            if url:
-                break
-        if not url:
-            url = (card.get("image_uris") or {}).get("normal")
-        if not url:
-            return "no image for this printing; skipped"
-        data = requests.get(url, headers=HEADERS, timeout=30).content
-        pm = QPixmap()
-        if not pm.loadFromData(data):
-            raise RuntimeError("Qt could not decode the card image")
-        return f"{pm.width()}x{pm.height()}"
-
-    def write_save_dir():
-        probe = SAVE_PATH.with_name(".write-probe")
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-        return str(SAVE_PATH.parent)
-
-    def render_icon():
-        pm = make_app_icon(64)
-        if pm.isNull():
-            raise RuntimeError("icon render produced a null pixmap")
-        return None
-
-    def export_formats():
-        # A temporary directory, so a selftest never touches a real collection.
-        sample = [{
-            "name": "Test Card", "mana_cost": "{1}{U}", "type_line": "Instant",
-            "set_name": "Testing", "oracle_text": "Draw a card.\nThen draw again.",
-            "scryfall_uri": "https://scryfall.com/", "saved_at": "2026-01-01T00:00:00+00:00",
-        }]
-        with tempfile.TemporaryDirectory() as tmp:
-            as_csv, as_json = Path(tmp) / "s.csv", Path(tmp) / "s.json"
-            export_records(sample, as_csv)
-            export_records(sample, as_json)
-            rows = list(csv.reader(as_csv.read_text(encoding="utf-8-sig").splitlines()))
-            if len(rows) != 2 or rows[0][0] != "Name" or rows[1][0] != "Test Card":
-                raise RuntimeError("CSV export did not round-trip")
-            if json.loads(as_json.read_text(encoding="utf-8")) != sample:
-                raise RuntimeError("JSON export did not round-trip")
-        return "csv + json"
-
-    def read_collection():
-        records = load_saved()
-        return f"{len(records)} card{'' if len(records) == 1 else 's'} on file"
-
-    check("scryfall api over TLS", fetch_card)
-    check("card image decode", fetch_image)
-    check("writable data directory", write_save_dir)
-    check("saved-card list readable", read_collection)
-    check("export to csv / json", export_formats)
-    check("icon rendering", render_icon)
-
-    if failures:
-        print(f"\nSELFTEST FAILED ({len(failures)}): {', '.join(failures)}")
-        return 1
-    print("\nSELFTEST PASSED")
-    return 0
-
-
 def main():
-    if "--selftest" in sys.argv[1:]:
-        sys.exit(selftest())
-
     app = QApplication(sys.argv)
-    # Names the app in the macOS menu bar / Dock and the Windows taskbar.
-    app.setApplicationName(APP_NAME)
-    app.setApplicationDisplayName(APP_NAME)
-    app.setOrganizationName(APP_NAME)
-    app.setWindowIcon(QIcon(make_app_icon(512)))
     app.setStyleSheet(STYLE)  # app-level so it reaches the scene-embedded UI
     window = MagicCardWindow()
     window.show()
